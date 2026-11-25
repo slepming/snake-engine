@@ -197,10 +197,10 @@ impl EngineContext {
     where
         T: GameObject + Send + Sync + 'static,
     {
-        let mut world = self.game.world.write().unwrap();
+        let world = self.game.world.read().unwrap();
 
         // Canvas is first object in objects hierarchy. We find first canvas in world and use it
-        let canvas_f = world.query_mut::<&mut Canvas>();
+        let mut canvas_f = world.query::<&mut Canvas>();
 
         let mut canvas_v: Vec<&mut Canvas> = canvas_f.into_iter().collect();
 
@@ -331,8 +331,6 @@ impl EngineContext {
 
                         let vertex_count = SQUARE_VERTEX.len() as u32;
                         let vertex_cursor = vertex_cursors[id];
-
-                        //entity.update(&mut self.game.world_buffer);
 
                         let pipeline = pipeline_cache
                             .get(&obj.1.1.as_ref().to_ascii_lowercase())
@@ -593,24 +591,40 @@ impl ApplicationHandler for EngineContext {
 
         self.scheduler.0.update();
 
-        let mut world_write = self.game.world.write().unwrap();
-        let world = &mut world_write;
+        debug!("Object executing..");
+        let world_read = self.game.world.read().unwrap();
 
         let game_buffer = &mut self.game.world_buffer;
 
-        for object in world.query_mut::<&mut Canvas>() {
+        for object in world_read.query::<&mut Canvas>().iter() {
             object.start(game_buffer);
         }
 
-        game_buffer.execute_commands(world);
+        drop(world_read);
 
-        for object in world.query_mut::<&mut DynObject>() {
-            object.start(game_buffer);
-        }
+        let mut world_write = self.game.world.write().unwrap();
+        let world = &mut world_write;
 
         game_buffer.execute_commands(world);
 
         drop(world_write);
+
+        let world_read = self.game.world.read().unwrap();
+
+        for object in world_read.query::<&mut DynObject>().iter() {
+            object.start(game_buffer);
+        }
+
+        drop(world_read);
+
+        let mut world_write = self.game.world.write().unwrap();
+        let world = &mut world_write;
+
+        game_buffer.execute_commands(world);
+
+        drop(world_write);
+        
+        debug!("Object executed. World droped");
 
         self.rcx = Some(RenderContext {
             window,

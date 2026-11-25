@@ -6,6 +6,7 @@ use std::{
 use hecs::World;
 use rayon::ThreadPool;
 use snake_macros::static_game_object;
+use tracing::debug;
 use vulkano::{device::Queue, image::sampler::Sampler};
 use winit::dpi::PhysicalPosition;
 
@@ -56,6 +57,7 @@ impl GameContext {
             sampler.clone(),
             thread_pool,
             fonts.clone(),
+            world.clone(),
             storage.clone(),
         );
 
@@ -107,6 +109,8 @@ impl GameObject for Canvas {
     fn update(&mut self, _world: &mut EntityComponent) {}
 
     fn start(&mut self, world: &mut EntityComponent) {
+        debug!("Canvas creating..");
+        debug!("Command buffer length: {}", self.buffer.len());
         for command in self.buffer.drain(..) {
             match command {
                 CanvasCommand::CreateObject {
@@ -115,8 +119,9 @@ impl GameObject for Canvas {
                     shape,
                     class,
                     colour,
-                } => world.add_with_class(object, transform, shape, class, colour),
+                } => _ = world.add_with_class(object, transform, shape, class, colour),
             }
         }
+        debug!("Canvas created..");
     }
 }

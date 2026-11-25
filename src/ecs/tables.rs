@@ -1,29 +1,25 @@
 use crate::{
-    Constants, RenderGameObject, RenderText,
+    RenderGameObject, RenderText,
     drw::drawable::DescriptorID,
     fnt::font::TextFont,
     game::GameObject,
     geom::{matrix::Transform, shapes::Shapes},
     mem::engine_memory::EngineMemory,
-    res::{assets::TextureStorage, cache::CacheProvider},
+    res::{assets::TextureStorage},
 };
 use color::Rgba8;
-use hecs::CommandBuffer;
+use hecs::{CommandBuffer, Component, Ref, RefMut};
 pub use hecs::{Bundle, ComponentError, Entity, World};
 use rayon::ThreadPool;
+use tracing::debug;
 use std::{
     any::{TypeId, type_name},
     io::Cursor,
-    sync::{Arc, Mutex},
+    sync::{Arc, RwLock},
 };
-use vulkano::{
-    command_buffer::{
-        AutoCommandBufferBuilder, CommandBufferInheritanceInfo, CommandBufferUsage,
-        SecondaryAutoCommandBuffer,
-    },
-    image::sampler::Sampler,
-    pipeline::Pipeline,
-};
+use vulkano::
+    image::sampler::Sampler
+;
 
 pub type DynObject = Box<dyn DynamicallyObjectAlias>;
 
@@ -32,6 +28,7 @@ impl<T> DynamicallyObjectAlias for T where T: GameObject + Send + Sync {}
 
 pub struct EntityComponent {
     pub(crate) buffer: CommandBuffer,
+    world: Arc<RwLock<World>>,
     memory: Arc<EngineMemory>,
     thread_pool: Arc<ThreadPool>,
     sampler: Arc<Sampler>,
@@ -45,6 +42,7 @@ impl EntityComponent {
         sampler: Arc<Sampler>,
         thread_pool: Arc<ThreadPool>,
         fonts: Arc<TextFont>,
+        world: Arc<RwLock<World>>,
         storage: Arc<TextureStorage>,
     ) -> Self {
         Self {
@@ -53,60 +51,9 @@ impl EntityComponent {
             sampler,
             thread_pool,
             fonts,
+            world,
             storage,
         }
-    }
-    pub(crate) fn _draw_secondary_command_buffer(
-        &mut self,
-        constants: Constants,
-        secondary_command_buffers: Arc<Mutex<Vec<Arc<SecondaryAutoCommandBuffer>>>>,
-        shape_name: String,
-        class: ClassInfo,
-        vertex_cursor: u32,
-        vertex_count: u32,
-        queue_index: u32,
-    ) {
-        let command_buffer_allocator = self.memory.command_buffer_allocator.clone();
-        let pipeline_cache = self.memory.pipelines.clone();
-        let descriptor_set_cache = self.memory.descriptors.clone();
-        let command_buffers = secondary_command_buffers.clone();
-
-        let mut builder = AutoCommandBufferBuilder::secondary(
-            command_buffer_allocator,
-            queue_index,
-            CommandBufferUsage::OneTimeSubmit,
-            CommandBufferInheritanceInfo::default(),
-        )
-        .expect("Secondary buffer creating error");
-
-        let pipeline = pipeline_cache.get(&shape_name).unwrap();
-
-        let layout = pipeline.layout();
-        if !layout.push_constant_ranges().is_empty() {
-            builder
-                .push_constants(pipeline.layout().clone(), 0, constants)
-                .unwrap();
-        }
-
-        builder.bind_pipeline_graphics(pipeline.clone()).unwrap();
-        if let Some(desc) = descriptor_set_cache.get(&class.class_name) {
-            builder
-                .bind_descriptor_sets(
-                    vulkano::pipeline::PipelineBindPoint::Graphics,
-                    pipeline.layout().clone(),
-                    0,
-                    desc.clone(),
-                )
-                .unwrap();
-        }
-        unsafe {
-            builder.draw(vertex_count, 1, vertex_cursor, 0).unwrap();
-        }
-
-        command_buffers
-            .lock()
-            .unwrap()
-            .push(builder.build().unwrap());
     }
 
     pub fn add<G>(&mut self, drw: G, transformation: Transform, color: Rgba8)
@@ -134,8 +81,13 @@ impl EntityComponent {
         shape: Option<Shapes>,
         class: ClassInfo,
         colour: Rgba8,
-    ) {
-        self.push(drw, transformation, shape, class, colour);
+    ) -> Entity {
+        let world_locked = self.world.read().unwrap();
+        let entity = world_locked.reserve_entity();
+        drop(world_locked);
+        self.insert(drw, transformation, shape, class, colour, entity);
+
+        entity
     }
 
     pub fn add_text<G>(&mut self, drw: G, transformation: Transform, text_color: Rgba8)
@@ -211,11 +163,74 @@ impl EntityComponent {
         }
     }
 
+    fn insert(
+        &mut self,
+        drw: DynObject,
+        transformation: Transform,
+        shape: Option<Shapes>,
+        class: ClassInfo,
+        color: Rgba8,
+        entity: Entity,
+    ) {
+        debug!("{:?}", class);
+
+        let memory_allocator = self.memory.memory_allocator.clone();
+        let descriptor_set_allocator = self.memory.descriptor_allocator.clone();
+        let descriptor_set_cache = self.memory.descriptors.clone();
+        let pipeline_cache = self.memory.pipelines.clone();
+        let sampler = Some(self.sampler.clone());
+
+        let descriptor_id = DescriptorID::from(&class);
+
+        if let Some(shp) = shape {
+            debug!("Object contains shape");
+            let shape_clone = shp.clone();
+            // TODO Likely someday it's will crash
+            self.thread_pool.spawn(move || {
+                shape_clone.create_descriptor(
+                    descriptor_id,
+                    memory_allocator,
+                    descriptor_set_allocator,
+                    descriptor_set_cache,
+                    pipeline_cache,
+                    sampler,
+                );
+            });
+
+            self.buffer.insert(entity, (class, transformation, shp, drw, color));
+        } else {
+            //debug!("Object not contains shape");
+            self.buffer.insert(entity, (class, transformation, drw, color));
+        }
+    }
+
     pub fn remove<T>(&mut self, entity: Entity)
     where
         T: Bundle + 'static,
     {
         self.buffer.remove::<T>(entity);
+    }
+
+    pub fn with_component<T, F, R>(&self, entity: Entity, f: F) -> Result<R, ComponentError>
+    where
+        T: Component,
+        F: FnOnce(Ref<'_, T>) -> R,
+    {
+        let world_locked = self.world.read().unwrap();
+        let component = world_locked.get::<&T>(entity)?;
+
+        Ok(f(component))
+    }
+
+    pub fn with_component_mut<T, F, R>(&self, entity: Entity, f: F) -> Result<R, ComponentError>
+    where
+        T: Component,
+        F: FnOnce(RefMut<'_, T>) -> R,
+    {
+        let world_locked = self.world.read().unwrap();
+        let component = world_locked.get::<&mut T>(entity)?;
+
+        Ok(f(component))
     }
 
     #[allow(dead_code)]
