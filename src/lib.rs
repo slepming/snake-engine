@@ -49,13 +49,23 @@ use winit::{
 };
 
 use crate::{
-    cfg::Configuration, dbg::debug_utils::DebugUtils, ecs::tables::{ClassInfo, DynObject}, game::{Canvas, GameContext, GameObject}, geom::{
+    cfg::Configuration,
+    dbg::debug_utils::DebugUtils,
+    ecs::tables::{ClassInfo, DynObject},
+    game::{Canvas, GameContext, GameObject},
+    geom::{
         matrix::Transform,
         shapes::{SQUARE_VERTEX, Shapes},
-    }, mem::engine_memory::EngineMemory, render::{MeshBuffers, RenderContext}, res::{cache::CacheProvider, errors::WorldError}, text::sprite_text::SpriteTextCreateInfo, thread::scheduler::{Scheduler, SchedulerContext, create_scheduler}, utils::{
+    },
+    mem::engine_memory::EngineMemory,
+    render::{MeshBuffers, RenderContext},
+    res::{cache::CacheProvider, errors::WorldError},
+    text::sprite_text::SpriteTextCreateInfo,
+    thread::scheduler::{Scheduler, SchedulerContext, create_scheduler},
+    utils::{
         vulkan::{add_shaders, get_vulkan_instance, select_render_device},
         window::window_size_dependent_setup,
-    }
+    },
 };
 
 pub use snake_macros::{static_game_object, text_object};
@@ -251,8 +261,9 @@ impl EngineContext {
         let buffers: Arc<RwLock<Vec<Arc<dyn SecondaryCommandBufferAbstract>>>> =
             Arc::new(RwLock::new(Vec::with_capacity(THREAD_POOL_SIZE)));
 
-        let mut world = self.game.world.write().unwrap();
-        self.game.world_buffer.buffer.run_on(&mut world);
+        self.game.world_buffer.execute_commands();
+
+        let world = self.game.world.read().unwrap();
 
         if let Some(mesh) = mesh_buffers {
             #[cfg(feature = "profiling")]
@@ -383,7 +394,7 @@ impl EngineContext {
                 // I should move this
                 // handling to another
                 // thread.
-                e.1.update(&mut self.game.world_buffer);
+                e.1.update(&mut self.game.world_buffer, self.scheduler.1.clone());
             });
 
         let mut guard = buffers.write().unwrap();
@@ -401,9 +412,7 @@ impl ApplicationHandler for EngineContext {
         {
             window = Arc::new(
                 event_loop
-                    .create_window(
-                        self.configuration.window_attributes.clone()
-                    )
+                    .create_window(self.configuration.window_attributes.clone())
                     .unwrap(),
             );
         }
@@ -412,9 +421,7 @@ impl ApplicationHandler for EngineContext {
         {
             window = Arc::new(
                 event_loop
-                    .create_window(
-                        self.configuration.window_attributes.clone()
-                    )
+                    .create_window(self.configuration.window_attributes.clone())
                     .unwrap(),
             );
         }
@@ -589,42 +596,30 @@ impl ApplicationHandler for EngineContext {
 
         add_shaders(pipelines, self.device.clone(), render_pass.clone());
 
-        self.scheduler.0.update();
-
         debug!("Object executing..");
         let world_read = self.game.world.read().unwrap();
 
         let game_buffer = &mut self.game.world_buffer;
 
         for object in world_read.query::<&mut Canvas>().iter() {
-            object.start(game_buffer);
+            object.start(game_buffer, self.scheduler.1.clone());
         }
 
         drop(world_read);
 
-        let mut world_write = self.game.world.write().unwrap();
-        let world = &mut world_write;
-
-        game_buffer.execute_commands(world);
-
-        drop(world_write);
+        game_buffer.execute_commands();
 
         let world_read = self.game.world.read().unwrap();
 
         for object in world_read.query::<&mut DynObject>().iter() {
-            object.start(game_buffer);
+            object.start(game_buffer, self.scheduler.1.clone());
         }
 
         drop(world_read);
 
-        let mut world_write = self.game.world.write().unwrap();
-        let world = &mut world_write;
+        game_buffer.execute_commands();
 
-        game_buffer.execute_commands(world);
-
-        drop(world_write);
-        
-        debug!("Object executed. World droped");
+        debug!("Object executed. World clone droped");
 
         self.rcx = Some(RenderContext {
             window,
@@ -643,9 +638,6 @@ impl ApplicationHandler for EngineContext {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
-        self.game.frames += 1;
-        self.scheduler.0.update();
-
         match event {
             WindowEvent::CursorMoved { position, .. } => {
                 self.game.mouse_position = Some(position);
@@ -696,6 +688,9 @@ impl ApplicationHandler for EngineContext {
                 #[cfg(feature = "profiling")]
                 let _span = tracy_client::span!("Engine::update");
                 let window_size = self.rcx.as_ref().unwrap().window.inner_size();
+
+                self.game.frames += 1;
+                self.scheduler.0.update();
 
                 // Do not draw the frame when the screen size is zero. On Windows, this can occur
                 // when minimizing the application.

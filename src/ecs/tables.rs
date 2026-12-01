@@ -5,29 +5,28 @@ use crate::{
     game::GameObject,
     geom::{matrix::Transform, shapes::Shapes},
     mem::engine_memory::EngineMemory,
-    res::{assets::TextureStorage},
+    res::assets::TextureStorage,
 };
 use color::Rgba8;
-use hecs::{CommandBuffer, Component, Ref, RefMut};
 pub use hecs::{Bundle, ComponentError, Entity, World};
+use hecs::{CommandBuffer, Component, Ref, RefMut};
 use rayon::ThreadPool;
-use tracing::debug;
 use std::{
     any::{TypeId, type_name},
     io::Cursor,
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
 };
-use vulkano::
-    image::sampler::Sampler
-;
+use tracing::debug;
+use vulkano::image::sampler::Sampler;
 
 pub type DynObject = Box<dyn DynamicallyObjectAlias>;
 
 pub trait DynamicallyObjectAlias: GameObject + Send + Sync {}
 impl<T> DynamicallyObjectAlias for T where T: GameObject + Send + Sync {}
 
+#[derive(Clone)]
 pub struct EntityComponent {
-    pub(crate) buffer: CommandBuffer,
+    pub(crate) buffer: Arc<Mutex<CommandBuffer>>,
     world: Arc<RwLock<World>>,
     memory: Arc<EngineMemory>,
     thread_pool: Arc<ThreadPool>,
@@ -46,7 +45,7 @@ impl EntityComponent {
         storage: Arc<TextureStorage>,
     ) -> Self {
         Self {
-            buffer: CommandBuffer::new(),
+            buffer: Arc::new(Mutex::new(CommandBuffer::new())),
             memory,
             sampler,
             thread_pool,
@@ -56,26 +55,34 @@ impl EntityComponent {
         }
     }
 
-    pub fn add<G>(&mut self, drw: G, transformation: Transform, color: Rgba8)
+    pub fn add<G>(&self, drw: G, transformation: Transform, color: Rgba8) -> Entity
     where
         G: GameObject + RenderGameObject + Send + Sync + 'static,
     {
+        let world_locked = self.world.read().unwrap();
+
         // TODO Here we can use thread pool for parallel push in world
         let class = ClassInfo::of::<G>();
 
         let shape = drw.shape();
 
+        let entity = world_locked.reserve_entity();
+
+        drop(world_locked);
+
         let boxed_drw: DynObject = Box::new(drw);
 
-        self.push(boxed_drw, transformation, Some(shape), class, color);
-        // DescriptorSet,
-        // ClassInfo,
-        // Shapes,
-        // DynObject
+        let thread_pool = self.thread_pool.clone();
+
+        thread_pool.install(|| {
+            self.push(boxed_drw, transformation, Some(shape), class, color);
+        });
+
+        entity
     }
 
     pub fn add_with_class(
-        &mut self,
+        &self,
         drw: DynObject,
         transformation: Transform,
         shape: Option<Shapes>,
@@ -85,12 +92,16 @@ impl EntityComponent {
         let world_locked = self.world.read().unwrap();
         let entity = world_locked.reserve_entity();
         drop(world_locked);
-        self.insert(drw, transformation, shape, class, colour, entity);
+        let thread_pool = self.thread_pool.clone();
+
+        thread_pool.install(move || {
+            self.insert(drw, transformation, shape, class, colour, entity);
+        });
 
         entity
     }
 
-    pub fn add_text<G>(&mut self, drw: G, transformation: Transform, text_color: Rgba8)
+    pub fn add_text<G>(&self, drw: G, transformation: Transform, text_color: Rgba8)
     where
         G: GameObject + RenderText + Send + Sync + 'static,
     {
@@ -124,7 +135,7 @@ impl EntityComponent {
     }
 
     fn push(
-        &mut self,
+        &self,
         drw: DynObject,
         transformation: Transform,
         shape: Option<Shapes>,
@@ -156,15 +167,21 @@ impl EntityComponent {
                 );
             });
 
-            self.buffer.spawn((class, transformation, shp, drw, color));
+            self.buffer
+                .lock()
+                .unwrap()
+                .spawn((class, transformation, shp, drw, color));
         } else {
             //debug!("Object not contains shape");
-            self.buffer.spawn((class, transformation, drw, color));
+            self.buffer
+                .lock()
+                .unwrap()
+                .spawn((class, transformation, drw, color));
         }
     }
 
     fn insert(
-        &mut self,
+        &self,
         drw: DynObject,
         transformation: Transform,
         shape: Option<Shapes>,
@@ -197,10 +214,16 @@ impl EntityComponent {
                 );
             });
 
-            self.buffer.insert(entity, (class, transformation, shp, drw, color));
+            self.buffer
+                .lock()
+                .unwrap()
+                .insert(entity, (class, transformation, shp, drw, color));
         } else {
             //debug!("Object not contains shape");
-            self.buffer.insert(entity, (class, transformation, drw, color));
+            self.buffer
+                .lock()
+                .unwrap()
+                .insert(entity, (class, transformation, drw, color));
         }
     }
 
@@ -208,7 +231,7 @@ impl EntityComponent {
     where
         T: Bundle + 'static,
     {
-        self.buffer.remove::<T>(entity);
+        self.buffer.lock().unwrap().remove::<T>(entity);
     }
 
     pub fn with_component<T, F, R>(&self, entity: Entity, f: F) -> Result<R, ComponentError>
@@ -254,15 +277,19 @@ impl EntityComponent {
 
         let boxed_drw: DynObject = Box::new(drw);
 
-        self.buffer.insert(entity, (shape, boxed_drw));
+        self.buffer
+            .lock()
+            .unwrap()
+            .insert(entity, (shape, boxed_drw));
     }
 
     /// Executes commands from buffer immediately.
     ///
     /// # Note
     /// May cause unexpected errors
-    pub fn execute_commands(&mut self, world: &mut World) {
-        self.buffer.run_on(world);
+    pub fn execute_commands(&mut self) {
+        let mut world = self.world.write().unwrap();
+        self.buffer.lock().unwrap().run_on(&mut world);
     }
 }
 

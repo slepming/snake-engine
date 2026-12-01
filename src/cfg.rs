@@ -6,6 +6,8 @@ pub struct Configuration {
 
 impl Default for Configuration {
     fn default() -> Self {
-        Self { window_attributes: Window::default_attributes() }
+        Self {
+            window_attributes: Window::default_attributes(),
+        }
     }
 }

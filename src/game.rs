@@ -17,6 +17,7 @@ use crate::{
     geom::{matrix::Transform, shapes::ShapeCreateInfo},
     mem::engine_memory::EngineMemory,
     res::assets::TextureStorage,
+    thread::scheduler::SchedulerContext,
 };
 
 use color::Rgba8;
@@ -75,9 +76,9 @@ impl GameContext {
 /// Contains general functions for the operations of the object
 pub trait GameObject {
     /// Executes every frame
-    fn update(&mut self, world: &mut EntityComponent);
+    fn update(&mut self, world: &mut EntityComponent, scheduler: Arc<SchedulerContext>);
     /// Executes once at spawn object
-    fn start(&mut self, world: &mut EntityComponent);
+    fn start(&mut self, world: &mut EntityComponent, scheduler: Arc<SchedulerContext>);
 }
 
 pub enum CanvasCommand {
@@ -106,9 +107,9 @@ impl Canvas {
 }
 
 impl GameObject for Canvas {
-    fn update(&mut self, _world: &mut EntityComponent) {}
+    fn update(&mut self, _world: &mut EntityComponent, _: Arc<SchedulerContext>) {}
 
-    fn start(&mut self, world: &mut EntityComponent) {
+    fn start(&mut self, world: &mut EntityComponent, _: Arc<SchedulerContext>) {
         debug!("Canvas creating..");
         debug!("Command buffer length: {}", self.buffer.len());
         for command in self.buffer.drain(..) {
